@@ -1,0 +1,88 @@
+"""Die finding, die-frame extraction and the parse cache."""
+
+import numpy as np
+import pytest
+
+from pydxf import DieFrame, Geometry, Rect, die_named, find_dies, load_geometry
+
+
+def _geom(polys, layers):
+    """polys: list of (layer_index, [(x, y), ...], closed)."""
+    verts, start, count, lay, flags = [], [], [], [], []
+    for li, pts, closed in polys:
+        start.append(len(verts)); count.append(len(pts))
+        verts += pts; lay.append(li); flags.append(1 if closed else 0)
+    return Geometry(np.array(verts, float), np.array(start, np.int64), np.array(count, np.int64),
+                    np.array(lay, np.uint16), np.array(flags, np.uint8),
+                    np.array([[5000.0, 5000.0, 10.0]]), np.array([2], np.uint16), layers)
+
+
+def box(x0, y0, x1, y1):
+    return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+
+
+@pytest.fixture
+def mask():
+    # Chip1 on the left half; Chip2 top right with a waveguide running
+    # south -> north from y=0 to y=11000 at x=4000; a mark circle in Chip2.
+    return _geom([(0, box(-9000, -11000, 0, 11000), True),
+                  (1, box(0, 0, 9000, 11000), True),
+                  (2, box(3999, -100, 4001, 11100), True)],
+                 ["Chip1", "Chip2", "DevLayer"])
+
+
+def test_find_dies(mask):
+    dies = find_dies(mask)
+    assert [d.name for d in dies] == ["Chip1", "Chip2"]
+    assert dies[1].rect == Rect(0, 9000, 0, 11000)
+    with pytest.raises(KeyError, match="Chip1, Chip2"):
+        die_named(mask, "Chip7")
+
+
+def test_south_input_turns_to_west(mask):
+    frame = DieFrame(die_named(mask, "Chip2"), "south")
+    assert frame.rect == Rect(-5500, 5500, -4500, 4500)
+    # The die's south-edge midpoint lands on the west facet, north on east.
+    assert np.allclose(frame.to_die([[4500, 0], [4500, 11000]]), [[-5500, 0], [5500, 0]])
+    die = frame.extract(mask)
+    wg = np.concatenate(die.layer_polylines("DevLayer"))
+    # Cut at the dicing lines, now horizontal, at y = -(4000-4500) = 500.
+    assert wg[:, 0].min() == pytest.approx(-5500) and wg[:, 0].max() == pytest.approx(5500)
+    assert np.allclose(np.unique(np.round(wg[:, 1])), [499, 501])
+    # Circle moved with it; of Chip1 only the dicing line it shares is left.
+    assert np.allclose(die.circ[:, :2], frame.to_die([[5000, 5000]]))
+    shared = np.concatenate(die.layer_polylines("Chip1"))
+    assert np.allclose(shared[:, 1], frame.rect.y_max)
+
+
+def test_margin_keeps_overhang(mask):
+    die = DieFrame(die_named(mask, "Chip2"), "south").extract(mask, margin_um=200)
+    wg = np.concatenate(die.layer_polylines("DevLayer"))
+    assert wg[:, 0].min() == pytest.approx(-5600)
+
+
+@pytest.mark.parametrize("edge, turns", [("west", 0), ("north", 1), ("east", 2), ("south", 3)])
+def test_every_edge_ends_up_west(mask, edge, turns):
+    r = die_named(mask, "Chip2").rect
+    mid = {"west": (r.x_min, 5500), "east": (r.x_max, 5500),
+           "south": (4500, r.y_min), "north": (4500, r.y_max)}[edge]
+    frame = DieFrame(die_named(mask, "Chip2"), edge)
+    assert frame.quarter_turns == turns
+    p = frame.to_die([mid])[0]
+    assert p[0] == pytest.approx(frame.rect.x_min) and p[1] == pytest.approx(0)
+
+
+def test_bad_edge(mask):
+    with pytest.raises(ValueError):
+        DieFrame(die_named(mask, "Chip2"), "up")
+
+
+def test_cache_round_trip(tmp_path):
+    from pathlib import Path
+    sample = Path(__file__).with_name("sample.dxf")
+    a, hit_a = load_geometry(sample, tmp_path)
+    b, hit_b = load_geometry(sample, tmp_path)
+    assert (hit_a, hit_b) == (False, True)
+    assert a.layers == b.layers
+    for name in Geometry.ARRAYS:
+        assert np.array_equal(getattr(a, name), getattr(b, name))
