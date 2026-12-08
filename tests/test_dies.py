@@ -86,3 +86,23 @@ def test_cache_round_trip(tmp_path):
     assert a.layers == b.layers
     for name in Geometry.ARRAYS:
         assert np.array_equal(getattr(a, name), getattr(b, name))
+
+
+def test_concat_merges_layers_by_name(mask):
+    a = mask.only_layers(["DevLayer"])
+    b = Geometry(np.array([[1.0, 2.0], [3.0, 4.0]]), np.array([0], np.int64),
+                 np.array([2], np.int64), np.array([1], np.uint16), np.array([0], np.uint8),
+                 np.empty((0, 3)), np.empty(0, np.uint16), ["MarkLayer", "DevLayer"])
+    g = Geometry.concat([a, b])
+    assert g.layers == ["Chip1", "Chip2", "DevLayer", "MarkLayer"]
+    assert g.n_polylines == a.n_polylines + 1
+    assert len(g.layer_polylines("DevLayer")) == a.n_polylines + 1
+    assert np.allclose(g.layer_polylines("DevLayer")[-1], [[1, 2], [3, 4]])
+    assert len(g.circ) == len(a.circ)
+    assert g.layers[g.circ_layer[0]] == "DevLayer"
+
+
+def test_compact_drops_empty_layers(mask):
+    g = mask.only_layers(["DevLayer"]).compact()
+    assert g.layers == ["DevLayer"]
+    assert set(g.poly_layer.tolist()) == {0} and set(g.circ_layer.tolist()) == {0}

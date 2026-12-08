@@ -135,6 +135,44 @@ class Geometry:
             rings.append(np.vstack([v, v[:1]]) if closed else v)
         return rings
 
+    @classmethod
+    def concat(cls, parts: list["Geometry"]) -> "Geometry":
+        """One geometry holding all of `parts`, layers merged by name."""
+        layers: list[str] = []
+        for g in parts:
+            layers += [n for n in g.layers if n not in layers]
+        verts, start, count, play, flags, circ, clay = [], [], [], [], [], [], []
+        offset = 0
+        for g in parts:
+            remap = np.array([layers.index(n) for n in g.layers] or [0], np.uint16)
+            verts.append(g.verts)
+            start.append(g.poly_start + offset)
+            count.append(g.poly_count)
+            play.append(remap[g.poly_layer] if len(g.poly_layer) else g.poly_layer)
+            flags.append(g.poly_flags)
+            circ.append(g.circ)
+            clay.append(remap[g.circ_layer] if len(g.circ_layer) else g.circ_layer)
+            offset += len(g.verts)
+        cat = (lambda xs, empty: np.concatenate(xs) if xs else empty)
+        return cls(np.ascontiguousarray(cat(verts, np.empty((0, 2)))),
+                   cat(start, np.empty(0, np.int64)).astype(np.int64),
+                   cat(count, np.empty(0, np.int64)).astype(np.int64),
+                   cat(play, np.empty(0, np.uint16)).astype(np.uint16),
+                   cat(flags, np.empty(0, np.uint8)).astype(np.uint8),
+                   cat(circ, np.empty((0, 3))).reshape(-1, 3),
+                   cat(clay, np.empty(0, np.uint16)).astype(np.uint16), layers)
+
+    def compact(self) -> "Geometry":
+        """The same geometry with layers that hold nothing dropped (ids renumbered)."""
+        used = sorted(set(np.unique(self.poly_layer).tolist()) | set(np.unique(self.circ_layer).tolist()))
+        remap = np.zeros(max(len(self.layers), 1), np.uint16)
+        remap[used] = np.arange(len(used), dtype=np.uint16)
+        return Geometry(self.verts, self.poly_start, self.poly_count,
+                        remap[self.poly_layer] if len(self.poly_layer) else self.poly_layer,
+                        self.poly_flags, self.circ,
+                        remap[self.circ_layer] if len(self.circ_layer) else self.circ_layer,
+                        [self.layers[i] for i in used])
+
     def only_layers(self, names: list[str]) -> "Geometry":
         """The polylines and circles on `names`, layer ids unchanged."""
         ids = [i for i, n in enumerate(self.layers) if n in names]
