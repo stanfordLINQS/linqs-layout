@@ -56,31 +56,6 @@ class Rect:
                 "xmax": self.x_max, "ymax": self.y_max}
 
 
-def _clip_segment(p: np.ndarray, q: np.ndarray,
-                  r: Rect) -> tuple[np.ndarray, np.ndarray] | None:
-    """Liang-Barsky: the part of segment p->q inside `r`, or None."""
-    dx, dy = q[0] - p[0], q[1] - p[1]
-    t0, t1 = 0.0, 1.0
-    for num, den in ((p[0] - r.x_min, -dx), (r.x_max - p[0], dx),
-                     (p[1] - r.y_min, -dy), (r.y_max - p[1], dy)):
-        if den == 0.0:
-            if num < 0.0:
-                return None
-            continue
-        t = num / den
-        if den < 0.0:
-            if t > t1:
-                return None
-            t0 = max(t0, t)
-        else:
-            if t < t0:
-                return None
-            t1 = min(t1, t)
-    if t1 < t0:
-        return None
-    return (p + t0 * np.array([dx, dy]), p + t1 * np.array([dx, dy]))
-
-
 class Geometry:
     """Structure-of-arrays layout geometry: polylines in CSR, plus circles."""
 
@@ -159,6 +134,20 @@ class Geometry:
             closed = bool(self.poly_flags[i] & 1) and c > 1
             rings.append(np.vstack([v, v[:1]]) if closed else v)
         return rings
+
+    def only_layers(self, names: list[str]) -> "Geometry":
+        """The polylines and circles on `names`, layer ids unchanged."""
+        ids = [i for i, n in enumerate(self.layers) if n in names]
+        keep = np.isin(self.poly_layer, ids)
+        count = self.poly_count[keep]
+        starts = self.poly_start[keep]
+        verts = (np.concatenate([self.verts[s:s + c] for s, c in zip(starts, count)])
+                 if len(count) else self.verts[:0].copy())
+        start = np.concatenate([[0], np.cumsum(count)[:-1]]).astype(np.int64) if len(count) else starts.copy()
+        ck = np.isin(self.circ_layer, ids)
+        return Geometry(np.ascontiguousarray(verts), start, count.copy(),
+                        self.poly_layer[keep].copy(), self.poly_flags[keep].copy(),
+                        self.circ[ck].copy(), self.circ_layer[ck].copy(), list(self.layers))
 
     # -- rigid motion ------------------------------------------------------
 
@@ -267,25 +256,37 @@ class Geometry:
                       and rect.y_min - EDGE_EPS_UM <= p[1] <= rect.y_max + EDGE_EPS_UM)
             return [v.copy()] if inside else []
 
+        # Liang-Barsky on every segment at once; a straddling waveguide can be
+        # thousands of segments long and only its ends are actually cut.
         pts = np.vstack([v, v[:1]]) if closed else v
+        p, q = pts[:-1], pts[1:]
+        d = q - p
+        t0 = np.zeros(len(p))
+        t1 = np.ones(len(p))
+        ok = np.ones(len(p), bool)
+        for num, den in ((p[:, 0] - rect.x_min, -d[:, 0]), (rect.x_max - p[:, 0], d[:, 0]),
+                         (p[:, 1] - rect.y_min, -d[:, 1]), (rect.y_max - p[:, 1], d[:, 1])):
+            par = den == 0.0
+            ok &= ~(par & (num < 0.0))
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t = np.where(par, 0.0, num / np.where(par, 1.0, den))
+            t0 = np.where(~par & (den < 0.0), np.maximum(t0, t), t0)
+            t1 = np.where(~par & (den > 0.0), np.minimum(t1, t), t1)
+        ok &= t0 <= t1
+        a = p + t0[:, None] * d
+        b = p + t1[:, None] * d
+
         runs: list[np.ndarray] = []
-        cur: list[np.ndarray] = []
-        for a, b in zip(pts[:-1], pts[1:]):
-            seg = _clip_segment(a, b, rect)
-            if seg is None:
-                if len(cur) >= 2:
-                    runs.append(np.asarray(cur))
-                cur = []
-                continue
-            p, q = seg
-            if cur and abs(cur[-1][0] - p[0]) < 1e-9 and abs(cur[-1][1] - p[1]) < 1e-9:
-                cur.append(q)
-            else:
-                if len(cur) >= 2:
-                    runs.append(np.asarray(cur))
-                cur = [p, q]
-        if len(cur) >= 2:
-            runs.append(np.asarray(cur))
+        idx = np.nonzero(ok)[0]
+        if not len(idx):
+            return runs
+        # A run continues through consecutive kept segments that meet: where
+        # one clipped piece ends is where the next begins.
+        joined = (np.diff(idx) == 1) & np.all(np.abs(a[idx[1:]] - b[idx[:-1]]) < 1e-9, axis=1)
+        breaks = np.nonzero(~joined)[0] + 1
+        for group in np.split(idx, breaks):
+            run = np.vstack([a[group[:1]], b[group]])
+            runs.append(run)
         return runs
 
     def _clip_circles(self, rect: Rect) -> tuple[np.ndarray, np.ndarray]:
