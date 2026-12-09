@@ -96,13 +96,21 @@ class DieFrame:
         cx, cy = self.die.rect.center
         return geom.transformed(self.quarter_turns, translate=(-cx, -cy))
 
-    def extract(self, mask: Geometry, margin_um: float = 0.0) -> Geometry:
+    def extract(self, mask: Geometry, margin_um: float = 0.0,
+                dissolve: bool = False) -> Geometry:
         """The die cut out of the mask and moved into the die frame.
 
         `margin_um` keeps that much beyond the die outline, so geometry drawn
         to overhang the dicing line (waveguide ends) can still be seen and
-        measured; the die frame itself does not change."""
+        measured; the die frame itself does not change.
+
+        `dissolve` merges abutting polygons (`Geometry.dissolve_seams`) before
+        the cut, not after: a cut opens every ring it crosses, and an open ring
+        has no winding left to tell a seam from an edge."""
         r = self.die.rect
-        cut = mask.clip(Rect(r.x_min - margin_um, r.x_max + margin_um,
-                             r.y_min - margin_um, r.y_max + margin_um))
+        window = Rect(r.x_min - margin_um, r.x_max + margin_um,
+                      r.y_min - margin_um, r.y_max + margin_um)
+        if dissolve:
+            mask = mask.touching(window).dissolve_seams()
+        cut = mask.clip(window)
         return self._move(cut)

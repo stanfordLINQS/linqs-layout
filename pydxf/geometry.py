@@ -187,6 +187,115 @@ class Geometry:
                         self.poly_layer[keep].copy(), self.poly_flags[keep].copy(),
                         self.circ[ck].copy(), self.circ_layer[ck].copy(), list(self.layers))
 
+    def touching(self, rect: Rect) -> "Geometry":
+        """The polylines and circles whose bounding box meets `rect`, uncut.
+
+        What a cut has to look at before it cuts: an operation that needs
+        whole rings (`dissolve_seams`) runs on this, then `clip` cuts."""
+        n = self.poly_count
+        keep = np.zeros(len(n), bool)
+        if len(n):
+            first = np.concatenate([[0], np.cumsum(n)[:-1]])
+            v = self.verts[np.repeat(self.poly_start, n) + np.arange(n.sum()) - np.repeat(first, n)]
+            lo, hi = np.minimum.reduceat(v, first), np.maximum.reduceat(v, first)
+            keep = ((hi[:, 0] >= rect.x_min) & (lo[:, 0] <= rect.x_max) &
+                    (hi[:, 1] >= rect.y_min) & (lo[:, 1] <= rect.y_max))
+        c = self.circ
+        ck = ((c[:, 0] + c[:, 2] >= rect.x_min) & (c[:, 0] - c[:, 2] <= rect.x_max) &
+              (c[:, 1] + c[:, 2] >= rect.y_min) & (c[:, 1] - c[:, 2] <= rect.y_max))
+        count = n[keep]
+        starts = self.poly_start[keep]
+        verts = (np.concatenate([self.verts[s:s + k] for s, k in zip(starts, count)])
+                 if len(count) else self.verts[:0].copy())
+        start = np.concatenate([[0], np.cumsum(count)[:-1]]).astype(np.int64)
+        return Geometry(np.ascontiguousarray(verts), start[:len(count)], count.copy(),
+                        self.poly_layer[keep].copy(), self.poly_flags[keep].copy(),
+                        c[ck].copy(), self.circ_layer[ck].copy(), list(self.layers))
+
+    def dissolve_seams(self, names: list[str] | None = None,
+                       tol_um: float = 1e-4) -> "Geometry":
+        """Closed polygons on `names` (default: every layer) replaced by the
+        outline of their union, for pieces that tile without overlapping.
+
+        Fractured writes and pixel-built text arrive as many abutting polygons;
+        drawn as outlines, every shared edge is a zero-width seam. Orient each
+        ring counter-clockwise and a seam is the same stretch of line covered
+        once in each direction, so the net coverage of every collinear stretch
+        is the boundary: nonzero where it is real, zero along a seam. Partial
+        overlaps (a narrow bar butting into a wide pad) cancel on the shared
+        sub-interval only. Overlapping interiors are not unioned; nothing a
+        fracture emits needs that. The result is open two-point segments.
+        """
+        ids = range(len(self.layers)) if names is None else             [i for i, n in enumerate(self.layers) if n in names]
+        closed = (self.poly_flags & 1).astype(bool) & np.isin(self.poly_layer, list(ids))
+        if not closed.any():
+            return self
+        rings = np.nonzero(closed)[0]
+        cnt = self.poly_count[rings]
+        st = self.poly_start[rings]
+        last = st + cnt - 1
+        # A ring that repeats its first vertex at the end loses the repeat.
+        cnt = cnt - np.all(self.verts[st] == self.verts[last], axis=1)
+        ring_ok = cnt >= 3
+        rings, cnt, st = rings[ring_ok], cnt[ring_ok], st[ring_ok]
+        ring_of = np.repeat(np.arange(len(rings)), cnt)
+        first = np.concatenate([[0], np.cumsum(cnt)[:-1]])
+        pos = np.arange(cnt.sum()) - np.repeat(first, cnt)
+        a = self.verts[np.repeat(st, cnt) + pos]
+        b = self.verts[np.repeat(st, cnt) + (pos + 1) % np.repeat(cnt, cnt)]
+        area2 = np.add.reduceat(a[:, 0] * b[:, 1] - b[:, 0] * a[:, 1], first)
+        cw = (area2 < 0)[ring_of]
+        a, b = np.where(cw[:, None], b, a), np.where(cw[:, None], a, b)
+        lay = self.poly_layer[rings][ring_of].astype(np.int64)
+        d = b - a
+        length = np.hypot(d[:, 0], d[:, 1])
+        ok = length > tol_um
+        a, b, d, length, lay = a[ok], b[ok], d[ok], length[ok], lay[ok]
+        u = d / length[:, None]
+        # One direction per line: flip so u points into the right half-plane.
+        flip = (u[:, 0] < -1e-12) | ((np.abs(u[:, 0]) <= 1e-12) & (u[:, 1] < 0))
+        u[flip] *= -1
+        sign = np.where(flip, -1, 1)
+        off = a[:, 0] * -u[:, 1] + a[:, 1] * u[:, 0]
+        key = np.stack([lay, np.round(np.arctan2(u[:, 1], u[:, 0]) / 1e-7),
+                        np.round(off / tol_um)], 1).astype(np.int64)
+        _, line = np.unique(key, axis=0, return_inverse=True)
+        line = line.ravel()
+        t0 = np.einsum("ij,ij->i", a, u)
+        t1 = np.einsum("ij,ij->i", b, u)
+        lo, hi = np.minimum(t0, t1), np.maximum(t0, t1)
+        ev_line = np.concatenate([line, line])
+        ev_t = np.concatenate([lo, hi])
+        ev_w = np.concatenate([sign, -sign])
+        order = np.lexsort((ev_t, ev_line))
+        ev_line, ev_t, ev_w = ev_line[order], ev_t[order], ev_w[order]
+        run = np.cumsum(ev_w)
+        # Between event k and k+1 on the same line the coverage is run[k].
+        same = ev_line[:-1] == ev_line[1:]
+        keep = same & (run[:-1] != 0) & (ev_t[1:] - ev_t[:-1] > tol_um)
+        k = np.nonzero(keep)[0]
+        # Representative point and direction of each line, to map t back to xy.
+        first = np.zeros(line.max() + 1, np.int64)
+        first[line[::-1]] = np.arange(len(line))[::-1]
+        L = ev_line[k]
+        uu, base = u[first[L]], off[first[L]]
+        normal = np.stack([-uu[:, 1], uu[:, 0]], 1) * base[:, None]
+        p0 = normal + uu * ev_t[k][:, None]
+        p1 = normal + uu * ev_t[k + 1][:, None]
+        seg_layer = lay[first[L]].astype(np.uint16)
+
+        rest = ~closed
+        kept_count = self.poly_count[rest]
+        kept_verts = [self.verts[s:s + c] for s, c in zip(self.poly_start[rest], kept_count)]
+        n = len(k)
+        verts = np.concatenate(kept_verts + [np.stack([p0, p1], 1).reshape(-1, 2)])
+        count = np.concatenate([kept_count, np.full(n, 2, np.int64)]).astype(np.int64)
+        start = np.concatenate([[0], np.cumsum(count)[:-1]]).astype(np.int64)
+        return Geometry(np.ascontiguousarray(verts), start, count,
+                        np.concatenate([self.poly_layer[rest], seg_layer]).astype(np.uint16),
+                        np.concatenate([self.poly_flags[rest], np.zeros(n, np.uint8)]).astype(np.uint8),
+                        self.circ, self.circ_layer, list(self.layers))
+
     # -- rigid motion ------------------------------------------------------
 
     def transformed(self, quarter_turns: int = 0,

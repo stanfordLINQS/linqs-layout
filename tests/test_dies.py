@@ -106,3 +106,55 @@ def test_compact_drops_empty_layers(mask):
     g = mask.only_layers(["DevLayer"]).compact()
     assert g.layers == ["DevLayer"]
     assert set(g.poly_layer.tolist()) == {0} and set(g.circ_layer.tolist()) == {0}
+
+
+def _rings(rects, layer="L"):
+    from pydxf import Geometry
+    verts, start, count = [], [], []
+    for x0, y0, x1, y1 in rects:
+        start.append(sum(count)); count.append(4)
+        verts += [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    n = len(rects)
+    return Geometry(np.array(verts, float), np.array(start, np.int64), np.array(count, np.int64),
+                    np.zeros(n, np.uint16), np.ones(n, np.uint8), np.empty((0, 3)),
+                    np.empty(0, np.uint16), [layer])
+
+
+def _length(g):
+    v = g.verts.reshape(-1, 2, 2)
+    return float(np.hypot(*(v[:, 1] - v[:, 0]).T).sum())
+
+
+def test_dissolve_removes_shared_edges():
+    # Two unit squares side by side: the shared edge goes, the 2x1 outline stays.
+    g = _rings([(0, 0, 1, 1), (1, 0, 2, 1)]).dissolve_seams()
+    assert _length(g) == pytest.approx(6.0)
+    assert not (g.poly_flags & 1).any()
+
+
+def test_dissolve_cancels_partial_overlap_only():
+    # A 1-wide bar butting into the middle of a 3-tall pad: only the 1 um of the
+    # pad's edge the bar covers cancels.
+    g = _rings([(0, 0, 2, 3), (2, 1, 5, 2)]).dissolve_seams()
+    assert _length(g) == pytest.approx(2 * 2 + 3 + 2 + 2 * 3 + 1)
+
+
+def test_dissolve_handles_either_winding():
+    g = _rings([(0, 0, 1, 1)])
+    cw = g.verts.copy()[::-1].copy()
+    from pydxf import Geometry
+    g2 = Geometry.concat([g, Geometry(cw + [1, 0], g.poly_start, g.poly_count, g.poly_layer,
+                                      g.poly_flags, g.circ, g.circ_layer, g.layers)])
+    assert _length(g2.dissolve_seams()) == pytest.approx(6.0)
+
+
+def test_extract_dissolves_before_the_cut():
+    # Two tiles meeting at x=1 that run off the die: cut first, the seam would
+    # survive as an open line.
+    from pydxf.dies import Die, DieFrame
+    g = _rings([(-5, -1, 1, 1), (1, -1, 5, 1)])
+    frame = DieFrame(Die("Chip1", Rect(-2, 2, -2, 2)), "west")
+    out = frame.extract(g, dissolve=True)
+    v = out.verts.reshape(-1, 2, 2)
+    vertical = np.abs(v[:, 0, 0] - v[:, 1, 0]) < 1e-9
+    assert not vertical.any()
